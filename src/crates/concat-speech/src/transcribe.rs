@@ -178,6 +178,20 @@ pub struct Segment {
     pub end: f64,
     /// What was said.
     pub text: String,
+    /// Word timings reported by Whisper, relative to the transcribed window.
+    pub words: Vec<WordTiming>,
+}
+
+/// One recognized word and Whisper's token-derived time bounds.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WordTiming {
+    /// Seconds from the window's start.
+    pub start: f64,
+    /// Seconds from the window's start.
+    pub end: f64,
+    /// The word, including its punctuation.
+    pub text: String,
 }
 
 /// What to transcribe.
@@ -244,7 +258,9 @@ impl Transcriber {
                     size_bytes: model.approx_bytes,
                     downloaded: {
                         let path = dir.join(format!("ggml-{}.bin", model.id));
-                        path.is_file() && std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) >= model.approx_bytes.saturating_sub(1024)
+                        path.is_file()
+                            && std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+                                >= model.approx_bytes.saturating_sub(1024)
                     },
                 })
                 .collect(),
@@ -276,7 +292,9 @@ impl Transcriber {
             if concat_host::models::verify(&destination, digest).is_ok() {
                 progress(DownloadProgress {
                     id: id.to_owned(),
-                    received: std::fs::metadata(&destination).map(|meta| meta.len()).unwrap_or(0),
+                    received: std::fs::metadata(&destination)
+                        .map(|meta| meta.len())
+                        .unwrap_or(0),
                     total: known(id).map(|model| model.approx_bytes).unwrap_or(0),
                     unpacking: false,
                     done: true,
@@ -423,8 +441,7 @@ impl Transcriber {
                         );
                         let _ = std::fs::remove_file(&model_path);
                         self.download_model(dirs, &request.model_id, |_| {})?;
-                        open()
-                            .map_err(|error| format!("could not load the model: {error}"))?
+                        open().map_err(|error| format!("could not load the model: {error}"))?
                     } else {
                         return Err(format!("could not load the model: {error}"));
                     }
@@ -460,6 +477,7 @@ impl Transcriber {
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
         params.set_suppress_blank(true);
+        params.set_token_timestamps(true);
         // The raw hooks, not `set_abort_callback_safe`. whisper-rs 0.16's
         // safe one hands whisper a pointer to a boxed trait object with a
         // trampoline typed for the closure itself, so whisper reads the
@@ -503,7 +521,8 @@ impl Transcriber {
                 let start = segment.start_timestamp() as f64 / 100.0;
                 let end = segment.end_timestamp() as f64 / 100.0;
                 let text = segment.to_str_lossy().ok()?.trim().to_owned();
-                keep_segment(start, end, text)
+                let words = token_words(&segment, start, end);
+                keep_segment(start, end, text, words)
             })
             .collect())
     }
@@ -522,11 +541,77 @@ impl Transcriber {
 /// Whisper marks silence and music with bracketed stage directions
 /// ("[BLANK_AUDIO]", "(upbeat music)"). Those are not captions, and neither
 /// is an empty or degenerate span.
-fn keep_segment(start: f64, end: f64, text: String) -> Option<Segment> {
+fn token_words(
+    segment: &whisper_rs::WhisperSegment<'_>,
+    segment_start: f64,
+    segment_end: f64,
+) -> Vec<WordTiming> {
+    let mut words = Vec::new();
+    let mut current: Option<WordTiming> = None;
+    for index in 0..segment.n_tokens() {
+        let Some(token) = segment.get_token(index) else {
+            continue;
+        };
+        let Ok(raw) = token.to_str_lossy() else {
+            continue;
+        };
+        let raw = raw.into_owned();
+        if raw.trim().is_empty() || (raw.starts_with('<') && raw.ends_with('>')) {
+            continue;
+        }
+        let data = token.token_data();
+        let start = (data.t0 as f64 / 100.0).clamp(segment_start, segment_end);
+        let end = (data.t1 as f64 / 100.0).clamp(start, segment_end);
+        let starts_new_word = raw.chars().next().is_some_and(char::is_whitespace);
+        if starts_new_word {
+            if let Some(word) = current.take() {
+                words.push(word);
+            }
+        }
+        let mut pieces = raw.split_whitespace();
+        if let Some(first) = pieces.next() {
+            match current.as_mut() {
+                Some(word) => {
+                    word.text.push_str(first);
+                    word.end = word.end.max(end);
+                }
+                None => {
+                    current = Some(WordTiming {
+                        start,
+                        end,
+                        text: first.to_owned(),
+                    })
+                }
+            }
+        }
+        for piece in pieces {
+            if let Some(word) = current.take() {
+                words.push(word);
+            }
+            current = Some(WordTiming {
+                start,
+                end,
+                text: piece.to_owned(),
+            });
+        }
+    }
+    if let Some(word) = current {
+        words.push(word);
+    }
+    words.retain(|word| !word.text.is_empty() && word.end > word.start);
+    words
+}
+
+fn keep_segment(start: f64, end: f64, text: String, words: Vec<WordTiming>) -> Option<Segment> {
     if text.is_empty() || (text.starts_with('[') && text.ends_with(']')) {
         return None;
     }
-    (end > start).then_some(Segment { start, end, text })
+    (end > start).then_some(Segment {
+        start,
+        end,
+        text,
+        words,
+    })
 }
 
 #[cfg(test)]
@@ -536,12 +621,12 @@ mod tests {
     #[test]
     fn stage_directions_and_degenerate_spans_are_not_captions() {
         assert_eq!(
-            keep_segment(0.0, 2.5, " Hello there.".trim().to_owned()).map(|s| s.text),
+            keep_segment(0.0, 2.5, " Hello there.".trim().to_owned(), Vec::new()).map(|s| s.text),
             Some("Hello there.".to_owned())
         );
-        assert!(keep_segment(2.5, 2.5, "degenerate".to_owned()).is_none());
-        assert!(keep_segment(3.0, 4.0, "[BLANK_AUDIO]".to_owned()).is_none());
-        assert!(keep_segment(3.0, 4.0, String::new()).is_none());
+        assert!(keep_segment(2.5, 2.5, "degenerate".to_owned(), Vec::new()).is_none());
+        assert!(keep_segment(3.0, 4.0, "[BLANK_AUDIO]".to_owned(), Vec::new()).is_none());
+        assert!(keep_segment(3.0, 4.0, String::new(), Vec::new()).is_none());
     }
 
     #[test]

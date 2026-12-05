@@ -1,5 +1,7 @@
 package com.itamadersomajinc.noracraft.ui.editor.panels
 
+import com.itamadersomajinc.noracraft.ui.home.OfflineModelsSheet
+
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInVertically
@@ -136,6 +138,7 @@ fun PanelHost(vm: EditorViewModel) {
                 Panel.BatchEdit -> BatchEditPanel(vm)
                 Panel.Beats -> BeatsPanel(vm)
                 Panel.Stabilize -> StabilizePanel(vm)
+                Panel.OfflineModels -> OfflineModelsSheet(context = vm.getApplication(), onDismiss = { vm.panel = null }, onMessage = { vm.message = it })
             }
         }
     }

@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -116,8 +117,7 @@ fun EditorScreen(path: String, incoming: List<Uri>, then: String? = null, close:
         scope.launch {
             vm.stop()
             saveCover(vm)
-            vm.close()
-            close()
+            if (vm.close()) close()
         }
     }
 
@@ -156,9 +156,14 @@ fun EditorScreen(path: String, incoming: List<Uri>, then: String? = null, close:
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
             TopBar(vm = vm, onClose = ::leave, onExport = ::export)
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-                // the preview and the timeline share what the bars leave, about 60:40
-                val free = maxHeight - EditorMetrics.PlayBarHeight
-                val timelineHeight = maxOf(EditorMetrics.TimelineHeight, free * 0.4f)
+                val free = (maxHeight - EditorMetrics.PlayBarHeight).coerceAtLeast(0.dp)
+                val compact = maxHeight < 560.dp
+                val wide = maxWidth >= 700.dp || maxWidth > maxHeight
+                val timelineHeight = when {
+                    compact -> maxOf(108.dp, minOf(168.dp, free * 0.42f))
+                    wide -> maxOf(176.dp, minOf(280.dp, free * 0.34f))
+                    else -> maxOf(EditorMetrics.TimelineHeight, free * 0.4f)
+                }
                 vm.timelineHeight = timelineHeight
                 vm.areaHeight = maxHeight
                 Column(Modifier.fillMaxSize()) {
@@ -235,6 +240,28 @@ private fun TopBar(vm: EditorViewModel, onClose: () -> Unit, onExport: () -> Uni
         }
         Spacer(Modifier.width(9.dp))
         Box(
+            Modifier.height(32.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(if (vm.proxyPreview) Palette.Accent.copy(alpha = 0.24f) else Palette.Chip)
+                .clickable { vm.toggleProxyPreview() }
+                .padding(horizontal = 9.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(if (vm.proxyPreview) "Proxy" else "Full", style = Type.Small.copy(color = Palette.Text))
+        }
+        Spacer(Modifier.width(7.dp))
+        Box(
+            Modifier.height(32.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(if (vm.safeAreaGuides) Palette.Accent.copy(alpha = 0.24f) else Palette.Chip)
+                .clickable { vm.toggleSafeAreaGuides() }
+                .padding(horizontal = 8.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("Safe", style = Type.Small.copy(color = Palette.Text))
+        }
+        Spacer(Modifier.width(7.dp))
+        Box(
             Modifier
                 .height(32.dp)
                 .width(65.dp)
@@ -284,6 +311,23 @@ fun Preview(vm: EditorViewModel, modifier: Modifier) {
                 .background(Color.Black),
         ) {
             image?.let { Image(it, contentDescription = null, contentScale = ContentScale.FillBounds, modifier = Modifier.fillMaxSize()) }
+            if (vm.safeAreaGuides) {
+                Canvas(Modifier.fillMaxSize()) {
+                    val left = size.width * 0.06f
+                    val right = size.width * 0.94f
+                    val top = size.height * 0.10f
+                    val bottom = size.height * 0.72f
+                    val guide = Color(0xCC45E5D2)
+                    drawRect(
+                        color = guide,
+                        topLeft = Offset(left, top),
+                        size = androidx.compose.ui.geometry.Size(right - left, bottom - top),
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.5.dp.toPx()),
+                    )
+                    drawLine(guide.copy(alpha = 0.55f), Offset(size.width * 0.06f, size.height * 0.44f), Offset(size.width * 0.94f, size.height * 0.44f), 1.dp.toPx())
+                    drawLine(guide.copy(alpha = 0.55f), Offset(size.width * 0.06f, size.height * 0.60f), Offset(size.width * 0.94f, size.height * 0.60f), 1.dp.toPx())
+                }
+            }
             // while drawing, the finger draws on the frame instead of moving what is on it
             // the eyedropper's tap goes to the picture, not into a stroke
             if (vm.panel == Panel.Draw && vm.pickColor == null) {
@@ -349,7 +393,7 @@ private fun rememberFrames(vm: EditorViewModel, width: Int, height: Int): ImageB
     val meter = remember { ScrubMeter() }
     val session = vm.session
     val revision = vm.timeline?.revision
-    LaunchedEffect(session, revision, width, height, vm.playing) {
+    LaunchedEffect(session, revision, width, height, vm.playing, vm.proxyPreview) {
         val s = session ?: return@LaunchedEffect
         if (vm.playing) {
             var frames = 0
@@ -364,7 +408,14 @@ private fun rememberFrames(vm: EditorViewModel, width: Int, height: Int): ImageB
                     since = now
                 }
                 val pic = withContext(Threads.preview) {
-                    runCatching { s.frame(at, width.toUInt(), height.toUInt(), Motion.PLAYING) }.getOrNull()
+                    runCatching {
+                        s.frame(
+                            at,
+                            width.toUInt(),
+                            height.toUInt(),
+                            if (vm.proxyPreview) Motion.PROXY_PLAYING else Motion.PLAYING,
+                        )
+                    }.getOrNull()
                 } ?: break
                 val b = pic.intoBitmap(buffers.take()) ?: break
                 buffers.put(b)
@@ -374,7 +425,12 @@ private fun rememberFrames(vm: EditorViewModel, width: Int, height: Int): ImageB
             suspend fun show(at: Long, motion: Motion) {
                 val started = System.nanoTime()
                 val pic = withContext(Threads.preview) {
-                    runCatching { s.frame(at, width.toUInt(), height.toUInt(), motion) }.getOrNull()
+                    val actualMotion = if (vm.proxyPreview) when (motion) {
+                        Motion.STILL -> Motion.PROXY_STILL
+                        Motion.SCRUBBING -> Motion.PROXY_SCRUBBING
+                        else -> motion
+                    } else motion
+                    runCatching { s.frame(at, width.toUInt(), height.toUInt(), actualMotion) }.getOrNull()
                 } ?: return
                 if (motion == Motion.SCRUBBING) meter.add(started)
                 val b = pic.intoBitmap(buffers.take()) ?: return

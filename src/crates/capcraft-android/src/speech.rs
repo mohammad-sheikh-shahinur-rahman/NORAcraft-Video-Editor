@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use concat_project::Command;
 use concat_project::model::{ClipKind, TextStyle};
-use concat_speech::transcribe::TranscribeRequest;
+use concat_speech::transcribe::{TranscribeRequest, WordTiming};
 use concat_speech::tts::SpeakRequest;
 use concat_speech::{DownloadProgress, JobStage, Speech, Transcriber};
 
@@ -51,6 +51,19 @@ pub struct TranscriptLine {
     /// Where it ends.
     pub end_us: i64,
     /// The words.
+    pub text: String,
+    /// Word-level timing for synchronized highlighting and adjustment.
+    pub words: Vec<TranscriptWord>,
+}
+
+/// One timed word in the transcript.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TranscriptWord {
+    /// Where it starts, microseconds into the timeline.
+    pub start_us: i64,
+    /// Where it ends.
+    pub end_us: i64,
+    /// The word, including its punctuation.
     pub text: String,
 }
 
@@ -231,6 +244,25 @@ pub fn download_speech_model(
     Ok(())
 }
 
+/// Removes a downloaded speech model after the native engine releases it.
+#[uniffi::export]
+pub fn delete_speech_model(id: String, family: String) -> Result<(), MobileError> {
+    let dirs = context()?.dirs.clone();
+    if family == "whisper" {
+        transcriber()
+            .delete_model(&dirs, &id)
+            .map_err(MobileError::Failed)
+    } else if matches!(family.as_str(), "kokoro" | "pocket") {
+        speech()
+            .delete_model(&dirs, &id)
+            .map_err(MobileError::Failed)
+    } else {
+        Err(MobileError::Failed(format!(
+            "unsupported speech model family: {family}"
+        )))
+    }
+}
+
 /// Stops a download in progress.
 #[uniffi::export]
 pub fn cancel_speech() {
@@ -254,8 +286,35 @@ const WORDS_PER_CAPTION: usize = 6;
 
 /// A recognised phrase cut into captions of a few words each, the time
 /// shared out by how many letters each holds.
-fn chunks(from: f64, to: f64, text: &str) -> Vec<(f64, f64, String)> {
+fn chunks(from: f64, to: f64, text: &str, timed_words: &[WordTiming]) -> Vec<(f64, f64, String)> {
     let words: Vec<&str> = text.split_whitespace().collect();
+    if !timed_words.is_empty() {
+        let aligned: Vec<(f64, f64, String)> = timed_words
+            .iter()
+            .filter_map(|word| {
+                let start = word.start.clamp(from, to);
+                let end = word.end.clamp(start, to);
+                (end > start && !word.text.trim().is_empty())
+                    .then(|| (start, end, word.text.trim().to_owned()))
+            })
+            .collect();
+        if !aligned.is_empty() && aligned.len() == words.len() {
+            return aligned
+                .chunks(WORDS_PER_CAPTION)
+                .map(|chunk| {
+                    (
+                        chunk[0].0,
+                        chunk[chunk.len() - 1].1,
+                        chunk
+                            .iter()
+                            .map(|word| word.2.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    )
+                })
+                .collect();
+        }
+    }
     if words.len() <= WORDS_PER_CAPTION {
         return vec![(from, to, words.join(" "))];
     }
@@ -321,6 +380,39 @@ impl MobileSession {
         listener: Arc<dyn SpeechListener>,
     ) -> Result<(), MobileError> {
         self.caption(model_id, replace, true, listener)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caption_chunks_use_whisper_word_times_instead_of_evenly_dividing_a_phrase() {
+        let words = [
+            ("One", 1.0, 1.1),
+            ("two", 1.1, 1.25),
+            ("three", 1.25, 1.4),
+            ("four", 1.4, 1.55),
+            ("five", 1.55, 1.7),
+            ("six", 1.7, 1.85),
+            ("seven", 2.2, 2.4),
+        ]
+        .into_iter()
+        .map(|(text, start, end)| WordTiming {
+            start,
+            end,
+            text: text.to_owned(),
+        })
+        .collect::<Vec<_>>();
+
+        let chunks = chunks(1.0, 2.5, "One two three four five six seven", &words);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(
+            chunks[0],
+            (1.0, 1.85, "One two three four five six".to_owned())
+        );
+        assert_eq!(chunks[1], (2.2, 2.4, "seven".to_owned()));
     }
 }
 
@@ -394,7 +486,16 @@ impl MobileSession {
                                 let from = start + segment.start / speed.max(1e-6);
                                 let to = start + segment.end / speed.max(1e-6);
                                 if to - from > 0.05 {
-                                    captions.extend(chunks(from, to, &text));
+                                    let words: Vec<_> = segment
+                                        .words
+                                        .iter()
+                                        .map(|word| WordTiming {
+                                            start: start + word.start / speed.max(1e-6),
+                                            end: start + word.end / speed.max(1e-6),
+                                            text: word.text.clone(),
+                                        })
+                                        .collect();
+                                    captions.extend(chunks(from, to, &text, &words));
                                 }
                             }
                         }
@@ -461,10 +562,28 @@ impl MobileSession {
                                 let from = start + segment.start / speed.max(1e-6);
                                 let to = start + segment.end / speed.max(1e-6);
                                 if !text.is_empty() && to - from > 0.05 {
+                                    let words = segment
+                                        .words
+                                        .into_iter()
+                                        .filter_map(|word| {
+                                            let word_start =
+                                                crate::micros(start + word.start / speed.max(1e-6))
+                                                    .clamp(crate::micros(from), crate::micros(to));
+                                            let word_end =
+                                                crate::micros(start + word.end / speed.max(1e-6))
+                                                    .clamp(word_start, crate::micros(to));
+                                            (word_end > word_start).then_some(TranscriptWord {
+                                                start_us: word_start,
+                                                end_us: word_end,
+                                                text: word.text,
+                                            })
+                                        })
+                                        .collect();
                                     lines.push(TranscriptLine {
                                         start_us: crate::micros(from),
                                         end_us: crate::micros(to),
                                         text,
+                                        words,
                                     });
                                 }
                             }
@@ -624,7 +743,7 @@ impl MobileSession {
                         above: false,
                         start: *from,
                         style: Some(caption_style(text)),
-                        duration: Some((to - from).max(0.1)),
+                        duration: Some((to - from).max(0.05)),
                         offset_y: Some(0.32),
                     }),
             );
@@ -645,6 +764,36 @@ impl MobileSession {
             }]
         };
         self.place_many(RowKind::Text, first, last - first, make, then)
+    }
+}
+
+#[uniffi::export]
+impl MobileSession {
+    /// Places the transcript's word-level timings as individual captions,
+    /// so each word appears at the time Whisper heard it.
+    pub fn place_word_captions(
+        &self,
+        lines: Vec<TranscriptLine>,
+        replace: bool,
+    ) -> Result<crate::session::TimelineView, MobileError> {
+        let captions: Vec<(f64, f64, String)> = lines
+            .into_iter()
+            .flat_map(|line| line.words)
+            .filter(|word| word.end_us > word.start_us)
+            .map(|word| {
+                (
+                    crate::seconds(word.start_us),
+                    crate::seconds(word.end_us),
+                    word.text,
+                )
+            })
+            .collect();
+        if captions.is_empty() {
+            return Err(MobileError::Failed(
+                "This transcript has no word timings. Run transcription again.".to_owned(),
+            ));
+        }
+        self.place_captions(&captions, replace)
     }
 }
 

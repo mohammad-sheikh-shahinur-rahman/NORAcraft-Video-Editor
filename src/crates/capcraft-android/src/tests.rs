@@ -7,8 +7,9 @@
 
 use crate::lanes::RowKind;
 use crate::library::{
-    create_project, delete_project, duplicate_project, list_projects, list_trash, rename_project,
-    restore_project, trash_project,
+    create_project, create_project_backup, delete_project, duplicate_project, list_project_backups,
+    list_projects, list_trash, rename_project, restore_project, restore_project_backup,
+    trash_project,
 };
 use crate::pauses::PausesRemoved;
 use crate::session::MobileSession;
@@ -44,6 +45,25 @@ fn a_project_is_made_listed_renamed_and_deleted() {
             .expect("listed")
             .iter()
             .any(|p| p.path == made.path)
+    );
+}
+
+#[test]
+fn restoring_a_project_backup_keeps_the_current_version_as_a_recovery_point() {
+    start();
+    let made = create_project("Before".to_owned(), 1080, 1920, 30).expect("made");
+    let backup = create_project_backup(made.path.clone()).expect("backup");
+    rename_project(made.path.clone(), "After".to_owned()).expect("renamed");
+
+    let restored =
+        restore_project_backup(made.path.clone(), backup.path.clone()).expect("restored");
+    assert_eq!(restored.name, "Before");
+    let backups = list_project_backups(made.path.clone()).expect("listed");
+    assert!(backups.iter().any(|item| item.path == backup.path));
+    assert!(
+        backups
+            .iter()
+            .any(|item| item.created_ms > backup.created_ms)
     );
 }
 

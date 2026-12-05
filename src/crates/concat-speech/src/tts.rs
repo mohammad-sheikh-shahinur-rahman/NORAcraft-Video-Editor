@@ -320,6 +320,8 @@ fn model_downloaded(dirs: &AppDirs, id: &str) -> bool {
     match family_of(id) {
         #[cfg(feature = "chatterbox")]
         Family::Chatterbox => crate::chatterbox::installed(&dir),
+        #[cfg(not(feature = "chatterbox"))]
+        Family::Chatterbox => false,
         Family::Kokoro => kokoro_installed(&dir),
         Family::Pocket => pocket_installed(&dir),
     }
@@ -688,6 +690,8 @@ impl Speech {
             let valid = match family_of(id) {
                 #[cfg(feature = "chatterbox")]
                 Family::Chatterbox => crate::chatterbox::installed(&unpacked),
+                #[cfg(not(feature = "chatterbox"))]
+                Family::Chatterbox => false,
                 Family::Kokoro => kokoro_installed(&unpacked),
                 Family::Pocket => pocket_installed(&unpacked),
             };

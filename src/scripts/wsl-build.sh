@@ -2,28 +2,27 @@
 # Builds NORAcraft Studio's Android app from source inside WSL (Ubuntu), on a
 # machine without a native Linux checkout:
 #
-#   bash scripts/wsl-build.sh [hours-out]
+#   bash scripts/wsl-build.sh
 #
-# What it does, once: copies the Rust/Android workspace from the Windows checkout
-# (J:\NORAcraft\src on /mnt/j) into ~/nc-src — a native-ext4 copy, because
-# building on /mnt is many times slower — installs the toolchain (rustup, the
-# pinned Rust from rust-toolchain.toml, cargo-ndk, clang, cmake, make, libclang,
-# OpenJDK 17), copies a slim Android SDK off E:\Dev\Android\sdk, builds FFmpeg
-# for the phone (the only fetch-and-build step, vendored under vendor/ffmpeg),
-# builds libcapcraft_android.so through cargo-ndk, and runs ./gradlew
-# assembleDebug, which generates UniFFI's Kotlin bindings from that library.
-# The debug APK lands in
-# ~/nc-src/crates/capcraft-android/android/app/build/outputs/apk/debug/.
+# What it does: copies the Rust/Android workspace and root-level assets
+# from the Windows checkout into ~/nc-src/src and ~/nc-src — native-ext4 copies,
+# because building on /mnt is many times slower — installs the toolchain, copies
+# a slim Android SDK, builds FFmpeg, fetches sherpa-onnx, builds
+# libcapcraft_android.so through cargo-ndk, and runs ./gradlew assembleDebug to
+# generate UniFFI's Kotlin bindings and the APK.
+# The APK lands in ~/nc-src/src/crates/capcraft-android/android/app/build/outputs/apk/debug/.
 set -euo pipefail
 
-src=/mnt/j/NORAcraft/src
-sdk_src=/mnt/e/Dev/Android/sdk
+repo_src=${NORACRAFT_REPO:-/mnt/j/NORAcraft}
+src="$repo_src/src"
+sdk_src=${ANDROID_SDK_SOURCE:-/mnt/e/Dev/Android/sdk}
 home_src="$HOME/nc-src"
+workspace="$home_src/src"
 abi=aarch64-linux-android
 only_env=${NORACRAFT_WSL_NO_SETUP:-}
 
 if [ -n "$only_env" ]; then
-  cd "$home_src"
+  cd "$workspace"
   eval "$(scripts/mobile-env.sh $abi)"
   cargo ndk -t arm64-v8a --platform 26 build --release -p capcraft-android --lib
   exit 0
@@ -33,14 +32,17 @@ echo "== 0. kernel deps =="
 SUDO=""
 if [ "$(id -u)" != 0 ]; then SUDO="sudo"; fi
 $SUDO apt-get update -y
-$SUDO apt-get install -y curl unzip zip build-essential clang libclang-dev cmake make rsync file openjdk-17-jdk-headless
+$SUDO apt-get install -y curl unzip zip build-essential clang libclang-dev cmake make pkg-config rsync file openjdk-17-jdk-headless
 
-echo "== 1. copying the workspace off /mnt/j (skips target/) =="
-mkdir -p "$home_src"
-rsync -a --delete --exclude 'target/' "$src/" "$home_src"/ 2>/dev/null || \
-  { [ -d "$home_src/crates/capcraft-android" ] || { echo "cannot reach $src" >&2; exit 1; }; }
+echo "== 1. copying workspace and root build assets off /mnt =="
+mkdir -p "$workspace"
+rsync -a --exclude 'target/' --exclude 'build/' --exclude '.gradle/' --exclude 'local.properties' "$src/" "$workspace"/
+mkdir -p "$home_src/fonts"
+rsync -a "$repo_src/fonts/" "$home_src/fonts/"
+cp "$repo_src/LICENSE" "$home_src/LICENSE"
+cp "$repo_src/THIRD_PARTY_NOTICES.md" "$home_src/THIRD_PARTY_NOTICES.md"
 
-cd "$home_src"
+cd "$workspace"
 
 echo "== 2. rustup + pinned toolchain + cargo-ndk =="
 if ! command -v rustup >/dev/null; then
@@ -54,7 +56,7 @@ if ! cargo ndk --version >/dev/null 2>&1; then
 fi
 
 echo "== 3. a slim Android SDK copy =="
-sdk_work=$HOME/android-sdk
+sdk_work=$HOME/nora-android-sdk
 if [ ! -d "$sdk_work/platforms/android-37" ] && [ -d "$sdk_src" ]; then
   # Exactly what the build names: one platform and one build-tools, copied
   # from the Windows SDK. An SDK that names the platform android-37.0 gets
@@ -73,7 +75,7 @@ fi
 # which WSL cannot execute. The Linux NDK is downloaded instead, unpacked to
 # the version name gradle pins - and a copy already unpacked is kept.
 ndk_apk=$sdk_work/ndk/29.0.14206865
-if [ ! -f "$ndk_apk/source.properties" ]; then
+if [ ! -x "$ndk_apk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" ]; then
   mkdir -p "$sdk_work/ndk"
   rm -rf "$ndk_apk"
   zip=$sdk_work/ndk/android-ndk-r29-linux.zip
@@ -84,16 +86,23 @@ if [ ! -f "$ndk_apk/source.properties" ]; then
 fi
 export ANDROID_HOME="$sdk_work"
 
-echo "== 4. FFmpeg for the phone (long; vendored, a repeat run skips it) =="
+echo "== 4. FFmpeg for the phone (long; built into vendor/) =="
 bash scripts/ffmpeg-mobile.sh $abi
 
-echo "== 5. the UI-only gradle switch off: this run does the full engine build =="
+echo "== 5. sherpa-onnx and native build environment =="
+sherpa_lib=vendor/sherpa-onnx/jniLibs/arm64-v8a
+if [ ! -f "$sherpa_lib/libsherpa-onnx-c-api.so" ] || [ ! -f "$sherpa_lib/libonnxruntime.so" ]; then
+  bash scripts/sherpa-mobile.sh $abi
+fi
+eval "$(scripts/mobile-env.sh $abi)"
+
+echo "== 6. the UI-only gradle switch off: this run does the full engine build =="
 prop=crates/capcraft-android/android/gradle.properties
 sed -i '/noracraft.prebuiltJniLibs/d' "$prop"
 
-echo "== 6. the app: engine, bindings, APK =="
+echo "== 7. the app: engine, bindings, APK =="
 cd crates/capcraft-android/android
 ./gradlew assembleDebug
 
 apk="app/build/outputs/apk/debug/app-debug.apk"
-[ -f "$apk" ] && echo "OK: $home_src/crates/capcraft-android/android/$apk" && cp "$apk" /mnt/j/NORAcraft/noracraft-debug.apk
+[ -f "$apk" ] && echo "OK: $workspace/crates/capcraft-android/android/$apk" && cp "$apk" "$repo_src/noracraft-debug.apk"

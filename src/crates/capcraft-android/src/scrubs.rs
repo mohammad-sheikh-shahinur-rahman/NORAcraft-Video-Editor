@@ -44,12 +44,21 @@ fn videos(session: &Session) -> Vec<(String, Video)> {
         .collect()
 }
 
-/// Queues the copy of every video not in `seen`, then adds it there. A
-/// copy already written is adopted at once.
+/// Queues preview copies for every video not in `seen`, then adds it there.
+/// Existing copies are adopted immediately; playback/export still retain
+/// the original media paths.
 pub(crate) fn see_to(session: &Session, seen: &mut HashSet<String>) {
     let project = Path::new(session.path());
     for (id, video) in videos(session) {
         if seen.insert(id) {
+            concat_host::proxy::ensure(
+                project,
+                &video.path,
+                video.width,
+                video.height,
+                video.range,
+                video.hdr,
+            );
             concat_host::scrub::ensure(
                 project,
                 &video.path,
@@ -74,6 +83,19 @@ pub(crate) fn sweep(session: &Session) {
     if swept > 0 {
         log::info!(
             "{swept} stale scrub copies swept from {}",
+            project.display()
+        );
+    }
+    let proxy_keep: HashSet<_> = videos(session)
+        .iter()
+        .filter_map(|(_, video)| {
+            concat_host::proxy::path_for(project, &video.path, video.range, video.hdr)
+        })
+        .collect();
+    let swept = concat_host::proxy::sweep(project, &proxy_keep);
+    if swept > 0 {
+        log::info!(
+            "{swept} stale preview proxies swept from {}",
             project.display()
         );
     }

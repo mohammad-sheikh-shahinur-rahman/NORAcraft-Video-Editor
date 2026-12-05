@@ -49,6 +49,7 @@ import com.itamadersomajinc.noracraft.engine.userMessage
 import com.itamadersomajinc.noracraft.ui.Palette
 import com.itamadersomajinc.noracraft.ui.Type
 import com.itamadersomajinc.noracraft.ui.editor.EditorViewModel
+import com.itamadersomajinc.noracraft.ui.editor.Panel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -236,7 +237,18 @@ fun SpeechPanel(vm: EditorViewModel, captions: Boolean, clipId: String?) {
                 )
                 Spacer(Modifier.height(12.dp))
             }
-            Text(if (captions) "Spoken language" else "Voice model", style = Type.Small)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(if (captions) "Spoken language" else "Voice model", style = Type.Small)
+                Text(
+                    "Manage models",
+                    style = Type.Small.copy(color = Palette.Accent),
+                    modifier = Modifier.clickable { vm.panel = Panel.OfflineModels }
+                )
+            }
             Spacer(Modifier.height(8.dp))
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 models.forEachIndexed { i, m ->

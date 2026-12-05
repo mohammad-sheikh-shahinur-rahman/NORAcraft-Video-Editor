@@ -139,6 +139,25 @@ fun BeatsPanel(vm: EditorViewModel) {
                 }
             }
         }
+        Spacer(Modifier.height(20.dp))
+        Row(Modifier.fillMaxWidth().padding(end = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+            listOf(
+                "Cut at beats" to "",
+                "Cut + dissolve" to "concat.dissolve",
+            ).forEachIndexed { index, (label, transition) ->
+                if (index > 0) Spacer(Modifier.width(10.dp))
+                Text(
+                    label,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color(0xFF3A3A3A))
+                        .clickable { vm.syncBeats(transition) }
+                        .padding(horizontal = 10.dp, vertical = 11.dp),
+                    style = Type.Body.copy(color = Palette.Text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+                )
+            }
+        }
     }
 }
 
