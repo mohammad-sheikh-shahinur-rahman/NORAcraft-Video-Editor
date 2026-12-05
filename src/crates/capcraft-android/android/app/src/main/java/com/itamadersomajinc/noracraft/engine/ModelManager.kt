@@ -3,6 +3,7 @@ package com.itamadersomajinc.noracraft.engine
 import android.content.Context
 import android.util.Log
 import com.itamadersomajinc.noracraft.core.SpeechListener
+import com.itamadersomajinc.noracraft.core.deleteSpeechModel
 import com.itamadersomajinc.noracraft.core.downloadSpeechModel
 import com.itamadersomajinc.noracraft.core.modelsFolder
 import kotlinx.coroutines.Dispatchers
@@ -356,6 +357,48 @@ object ModelManager {
         dest.deleteRecursively()
         memoryStates[id] = AssetState.NOT_DOWNLOADED
     }
+
+    suspend fun delete(id: String, context: Context? = null): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            val spec = specFor(id)
+                ?: return@withContext Result.failure(IllegalArgumentException("Unknown model: $id"))
+            synchronized(activeDownloads) {
+                if (activeDownloads.containsKey(spec.id)) {
+                    return@withContext Result.failure(
+                        IllegalStateException("Wait for this model download to finish before deleting it."),
+                    )
+                }
+            }
+            val root = rootDir()
+                ?: return@withContext Result.failure(IllegalStateException("Model storage is unavailable."))
+            val destination = File(root, spec.relativePath)
+            if (!destination.exists()) {
+                memoryStates[spec.id] = AssetState.NOT_DOWNLOADED
+                context?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    ?.edit()?.putString(spec.id, AssetState.NOT_DOWNLOADED.name)?.apply()
+                return@withContext Result.success(Unit)
+            }
+
+            val removed = if (spec.family in setOf("whisper", "kokoro", "pocket")) {
+                try {
+                    deleteSpeechModel(spec.id, spec.family)
+                    true
+                } catch (error: Exception) {
+                    return@withContext Result.failure<Unit>(error)
+                }
+            } else {
+                destination.deleteRecursively()
+            }
+            if (!removed) {
+                return@withContext Result.failure(
+                    IllegalStateException("Could not remove ${spec.label} from this device."),
+                )
+            }
+            memoryStates[spec.id] = AssetState.NOT_DOWNLOADED
+            context?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                ?.edit()?.putString(spec.id, AssetState.NOT_DOWNLOADED.name)?.apply()
+            Result.success(Unit)
+        }
 
     /**
      * Downloads an asset using bounded retries, atomic staging, verification, and mutex locking.

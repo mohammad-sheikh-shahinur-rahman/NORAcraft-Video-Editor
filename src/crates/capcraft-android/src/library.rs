@@ -44,6 +44,45 @@ pub struct ProjectSummary {
     pub cover: Option<String>,
 }
 
+/// One versioned project snapshot.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ProjectBackup {
+    /// The snapshot folder.
+    pub path: String,
+    /// When it was created, in milliseconds since the epoch.
+    pub created_ms: i64,
+    /// Bytes in the snapshot, including imported media.
+    pub size_bytes: i64,
+}
+
+/// A reusable project template, ready to fill with phone media.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ProjectTemplate {
+    /// The template bundle.
+    pub path: String,
+    /// The template's name.
+    pub name: String,
+    /// Output width.
+    pub width: u32,
+    /// Output height.
+    pub height: u32,
+    /// Placeholder clips that need user media.
+    pub slots: Vec<TemplateSlot>,
+}
+
+/// One media placeholder in a project template.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TemplateSlot {
+    /// The placeholder id used when filling the slot.
+    pub media_id: String,
+    /// The creator's label.
+    pub name: String,
+    /// The requested media kind.
+    pub kind: String,
+    /// How long the slot appears on the timeline.
+    pub seconds: f64,
+}
+
 /// Every project, the most recently changed first.
 #[uniffi::export]
 pub fn list_projects() -> Result<Vec<ProjectSummary>, MobileError> {
@@ -57,6 +96,95 @@ pub fn list_projects() -> Result<Vec<ProjectSummary>, MobileError> {
         .collect();
     found.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
     Ok(found)
+}
+
+/// Lists reusable templates stored on this device.
+#[uniffi::export]
+pub fn list_project_templates() -> Result<Vec<ProjectTemplate>, MobileError> {
+    let config = &context()?.dirs.config;
+    Ok(concat_host::templates::list(config)
+        .into_iter()
+        .map(template_record)
+        .collect())
+}
+
+/// Saves an open project as a reusable template bundle.
+#[uniffi::export]
+pub fn save_project_template(path: String, name: String) -> Result<ProjectTemplate, MobileError> {
+    let folder = inside_library(&path)?;
+    let session = crate::session::MobileSession::open(folder.to_string_lossy().into_owned())?;
+    let config = context()?.dirs.config.clone();
+    session.with_session(|session| {
+        let settings = session.settings();
+        let document = concat_project::to_document(&settings, session.project());
+        let saved = concat_host::templates::save(
+            &config,
+            &document,
+            &settings,
+            session.path(),
+            name.trim(),
+        )
+        .map_err(MobileError::Failed)?;
+        Ok(template_record(saved))
+    })
+}
+
+/// Creates a project from a template, filling slots with paths to media
+/// already imported or accessible to the app.
+#[uniffi::export]
+pub fn instantiate_project_template(
+    template_path: String,
+    name: String,
+    slot_paths: std::collections::HashMap<String, String>,
+) -> Result<ProjectSummary, MobileError> {
+    let config = &context()?.dirs.config;
+    let template = concat_host::templates::list(config)
+        .into_iter()
+        .find(|template| template.path == template_path)
+        .ok_or_else(|| MobileError::Failed("That project template is not available.".to_owned()))?;
+    let fills = template
+        .slots
+        .iter()
+        .map(|slot| {
+            let path = slot_paths.get(&slot.media_id).ok_or_else(|| {
+                MobileError::Failed(format!("Choose media for “{}” first.", slot.name))
+            })?;
+            let item = concat_host::media::probe(path)
+                .map_err(MobileError::Failed)?
+                .to_new_media();
+            Ok(concat_host::templates::SlotFill {
+                media_id: slot.media_id.clone(),
+                item,
+            })
+        })
+        .collect::<Result<Vec<_>, MobileError>>()?;
+    let project = concat_host::templates::instantiate(
+        &template_path,
+        &context()?.projects.to_string_lossy(),
+        name.trim(),
+        fills,
+    )
+    .map_err(MobileError::Failed)?;
+    summary(Path::new(&project.path))
+}
+
+fn template_record(template: concat_host::templates::TemplateInfo) -> ProjectTemplate {
+    ProjectTemplate {
+        path: template.path,
+        name: template.name,
+        width: template.width,
+        height: template.height,
+        slots: template
+            .slots
+            .into_iter()
+            .map(|slot| TemplateSlot {
+                media_id: slot.media_id,
+                name: slot.name,
+                kind: format!("{:?}", slot.kind).to_lowercase(),
+                seconds: slot.seconds,
+            })
+            .collect(),
+    }
 }
 
 /// One project's summary.
@@ -149,6 +277,101 @@ pub fn duplicate_project(path: String, name: String) -> Result<ProjectSummary, M
         projects::save(&new, &document)?;
     }
     summary(&to)
+}
+
+/// Creates a versioned recovery point of a project, without its rebuildable
+/// preview caches.
+#[uniffi::export]
+pub fn create_project_backup(path: String) -> Result<ProjectBackup, MobileError> {
+    let folder = inside_library(&path)?;
+    let target = snapshot_current(&folder)?;
+    backup_info(&target)
+}
+
+/// Lists recovery points newest first for a project.
+#[uniffi::export]
+pub fn list_project_backups(path: String) -> Result<Vec<ProjectBackup>, MobileError> {
+    let folder = inside_library(&path)?;
+    let root = backup_root(&folder)?;
+    let mut backups = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Ok(backups);
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            MobileError::Failed(format!(
+                "could not read backups in {}: {error}",
+                root.display()
+            ))
+        })?;
+        let backup = entry.path();
+        if backup.is_dir() && projects::is_project(&backup) {
+            backups.push(backup_info(&backup)?);
+        }
+    }
+    backups.sort_by(|left, right| right.created_ms.cmp(&left.created_ms));
+    Ok(backups)
+}
+
+/// Restores one snapshot in place. The current version is first saved as a
+/// recovery point, so a failed restore never discards the live project.
+#[uniffi::export]
+pub fn restore_project_backup(
+    path: String,
+    backup_path: String,
+) -> Result<ProjectSummary, MobileError> {
+    let folder = inside_library(&path)?;
+    let root = std::fs::canonicalize(backup_root(&folder)?)
+        .map_err(|error| format!("could not read project backups: {error}"))?;
+    let backup = std::fs::canonicalize(&backup_path)
+        .map_err(|error| format!("could not find that backup: {error}"))?;
+    if backup.parent() != Some(root.as_path()) || !projects::is_project(&backup) {
+        return Err(MobileError::Failed(
+            "That is not a backup of this project.".to_owned(),
+        ));
+    }
+
+    snapshot_current(&folder)?;
+    let staging = fresh_folder(&context()?.projects)?;
+    let staged = copy_tree(&backup, &staging, &backup.join("cache"))
+        .and_then(|()| copy_kept_copies(&backup.join("cache"), &staging.join("cache")));
+    if let Err(error) = staged {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(MobileError::Failed(format!(
+            "could not stage the restore: {error}"
+        )));
+    }
+
+    let rollback = root.join(format!(".restore-{}", now_ms()));
+    if let Err(error) = std::fs::rename(&folder, &rollback) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(MobileError::Failed(format!(
+            "could not protect the current project: {error}"
+        )));
+    }
+    if let Err(error) = std::fs::rename(&staging, &folder) {
+        let restore_error = std::fs::rename(&rollback, &folder).err();
+        let _ = std::fs::remove_dir_all(&staging);
+        let detail = restore_error
+            .map(|failure| {
+                format!(
+                    "; the safety copy remains at {} ({failure})",
+                    rollback.display()
+                )
+            })
+            .unwrap_or_default();
+        return Err(MobileError::Failed(format!(
+            "could not restore the backup: {error}{detail}"
+        )));
+    }
+    if let Err(error) = std::fs::remove_dir_all(&rollback) {
+        log::warn!(
+            "restored {}, but could not remove rollback folder {}: {error}",
+            folder.display(),
+            rollback.display()
+        );
+    }
+    summary(&folder)
 }
 
 /// Deletes a project folder and everything in it.
@@ -393,6 +616,53 @@ fn copy_tree(from: &Path, to: &Path, skip: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn backup_root(project: &Path) -> Result<PathBuf, MobileError> {
+    let name = project
+        .file_name()
+        .ok_or_else(|| MobileError::Failed("That is not a project.".to_owned()))?;
+    Ok(context()?.projects.with_file_name("backups").join(name))
+}
+
+fn snapshot_current(project: &Path) -> Result<PathBuf, MobileError> {
+    let root = backup_root(project)?;
+    std::fs::create_dir_all(&root)
+        .map_err(|error| format!("could not create {}: {error}", root.display()))?;
+    let base = now_ms();
+    let target = (base..base.saturating_add(1000))
+        .map(|stamp| root.join(format!("b{stamp}")))
+        .find(|candidate| match std::fs::create_dir(candidate) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(_) => false,
+        })
+        .ok_or_else(|| {
+            MobileError::Failed("could not create a unique project backup".to_owned())
+        })?;
+    let result = copy_tree(project, &target, &project.join("cache"))
+        .and_then(|()| copy_kept_copies(&project.join("cache"), &target.join("cache")));
+    if let Err(error) = result {
+        let _ = std::fs::remove_dir_all(&target);
+        return Err(MobileError::Failed(format!(
+            "could not create project backup: {error}"
+        )));
+    }
+    Ok(target)
+}
+
+fn backup_info(path: &Path) -> Result<ProjectBackup, MobileError> {
+    let created_ms = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix('b'))
+        .and_then(|stamp| stamp.parse::<i64>().ok())
+        .ok_or_else(|| MobileError::Failed(format!("invalid backup folder: {}", path.display())))?;
+    Ok(ProjectBackup {
+        path: path.to_string_lossy().into_owned(),
+        created_ms,
+        size_bytes: folder_size(path).min(i64::MAX as u64) as i64,
+    })
 }
 
 /// Every string in `value` that starts with `old` starts with `new` instead.

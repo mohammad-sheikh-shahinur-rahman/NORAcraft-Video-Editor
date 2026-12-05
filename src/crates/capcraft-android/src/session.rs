@@ -41,12 +41,18 @@ const STILL_SECONDS: f64 = 5.0;
 pub enum Motion {
     /// At rest: the files themselves, the exact frame.
     Still,
+    /// At rest: read a generated low-resolution proxy when one is available.
+    ProxyStill,
     /// Playing, or written out frame after frame: the files themselves,
     /// and the frames ahead decoded early.
     Playing,
+    /// Playing: read a generated low-resolution proxy when one is available.
+    ProxyPlaying,
     /// The playhead under a finger: each file's scrub copy where it has
     /// one, nothing decoded ahead.
     Scrubbing,
+    /// The playhead under a finger: read the scrub copy, then a proxy, when available.
+    ProxyScrubbing,
 }
 
 /// The open timeline, as the editor draws it.
@@ -477,6 +483,114 @@ impl MobileSession {
         let (path, document) = self.lock().session.prepare_save(None);
         concat_host::projects::save(&path, &document)?;
         Ok(())
+    }
+
+    /// Cuts the main visual track at the supplied beat times and optionally
+    /// gives each new cut a short transition, as one undoable edit.
+    pub fn sync_main_to_beats(
+        &self,
+        beat_times_us: Vec<i64>,
+        transition_id: String,
+    ) -> Result<TimelineView, MobileError> {
+        const EDGE_US: i64 = 100_000;
+        const TRANSITION_SECONDS: f64 = 0.25;
+        let mut state = self.lock();
+        let (main_id, clips): (String, Vec<(String, i64, i64)>) = {
+            let timeline = state.session.project().active();
+            let Some(main) = timeline.tracks.first() else {
+                return Ok(Self::view_of(&state));
+            };
+            (
+                main.id.clone(),
+                timeline
+                    .clips
+                    .iter()
+                    .filter(|clip| clip.track_id == main.id)
+                    .map(|clip| {
+                        (
+                            clip.id.clone(),
+                            micros(clip.start),
+                            micros(clip.start + clip.duration),
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let mut cuts: Vec<i64> = beat_times_us
+            .into_iter()
+            .filter(|time| *time >= 0)
+            .collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        if cuts.len() > 2_000 {
+            return Err(MobileError::Failed(
+                "There are too many beat marks to sync in one edit.".to_owned(),
+            ));
+        }
+
+        let mut splits = Vec::new();
+        for (clip_id, start, end) in clips {
+            for at_us in cuts
+                .iter()
+                .copied()
+                .filter(|at| *at > start + EDGE_US && *at < end - EDGE_US)
+                .rev()
+            {
+                splits.push(Command::SplitClips {
+                    clip_ids: vec![clip_id.clone()],
+                    time: seconds(at_us),
+                });
+                if splits.len() > 2_000 {
+                    return Err(MobileError::Failed(
+                        "There are too many beat cuts to sync in one edit.".to_owned(),
+                    ));
+                }
+            }
+        }
+        if splits.is_empty() {
+            return Ok(Self::view_of(&state));
+        }
+
+        let gesture = self.gesture();
+        Self::apply_all(&mut state, splits, Some(&gesture))?;
+        if !transition_id.trim().is_empty() {
+            let transition_clips: Vec<String> = state
+                .session
+                .project()
+                .active()
+                .clips
+                .iter()
+                .filter(|clip| {
+                    clip.track_id == main_id
+                        && cuts.binary_search(&micros(clip.start)).is_ok()
+                        && clip.transition_in.is_none()
+                })
+                .map(|clip| clip.id.clone())
+                .collect();
+            let commands = transition_clips
+                .into_iter()
+                .map(|clip_id| {
+                    serde_json::from_value(serde_json::json!({
+                        "op": "updateClip",
+                        "clipId": clip_id,
+                        "patch": {
+                            "transitionIn": {
+                                "id": transition_id,
+                                "duration": TRANSITION_SECONDS
+                            }
+                        }
+                    }))
+                    .map_err(|error| {
+                        MobileError::Failed(format!("could not prepare beat transition: {error}"))
+                    })
+                })
+                .collect::<Result<Vec<Command>, MobileError>>()?;
+            if !commands.is_empty() {
+                Self::apply_all(&mut state, commands, Some(&gesture))?;
+            }
+        }
+        state.session.end_gesture();
+        Ok(Self::changed(&mut state, None))
     }
 
     /// Renames the project (saved with the next save).
@@ -1124,9 +1238,12 @@ impl MobileSession {
             time: seconds(time_us).max(0.0),
             width,
             height,
-            moving: motion == Motion::Playing,
-            proxy: false,
-            scrub: motion == Motion::Scrubbing,
+            moving: matches!(motion, Motion::Playing | Motion::ProxyPlaying),
+            proxy: matches!(
+                motion,
+                Motion::ProxyStill | Motion::ProxyPlaying | Motion::ProxyScrubbing
+            ),
+            scrub: matches!(motion, Motion::Scrubbing | Motion::ProxyScrubbing),
             color_space,
         };
         let rgba = context
@@ -1136,9 +1253,9 @@ impl MobileSession {
         // A drag goes either way, and its next instant is a cheap read of
         // the scrub copy: nothing is decoded ahead of it.
         let ahead = match motion {
-            Motion::Playing => concat_media::prefetch::AHEAD,
-            Motion::Still => 2,
-            Motion::Scrubbing => 0,
+            Motion::Playing | Motion::ProxyPlaying => concat_media::prefetch::AHEAD,
+            Motion::Still | Motion::ProxyStill => 2,
+            Motion::Scrubbing | Motion::ProxyScrubbing => 0,
         };
         if ahead > 0 {
             let monitor = context.monitor.clone();

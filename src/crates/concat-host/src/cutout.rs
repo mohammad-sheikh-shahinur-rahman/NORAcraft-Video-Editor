@@ -470,8 +470,8 @@ pub(crate) fn load_or_repair<T>(
     asset: &str,
     file: &Path,
     digest: &str,
-    fetch: impl FnMut() -> Result<(), String>,
-    load: impl FnMut() -> Result<T, String>,
+    mut fetch: impl FnMut() -> Result<(), String>,
+    mut load: impl FnMut() -> Result<T, String>,
 ) -> Result<T, String> {
     let present = std::fs::metadata(file).is_ok_and(|meta| meta.is_file() && meta.len() > 0);
     if present {
@@ -482,7 +482,7 @@ pub(crate) fn load_or_repair<T>(
                     crate::models::record_state(
                         data,
                         asset,
-                        AssetState::Failed,
+                        crate::models::AssetState::Failed,
                         file,
                         Some(error.clone()),
                     );
@@ -496,11 +496,17 @@ pub(crate) fn load_or_repair<T>(
         }
     }
     if let Err(error) = fetch() {
-        crate::models::record_state(data, asset, AssetState::Failed, file, Some(error.clone()));
+        crate::models::record_state(
+            data,
+            asset,
+            crate::models::AssetState::Failed,
+            file,
+            Some(error.clone()),
+        );
         return Err(error);
     }
     let loaded = load()?;
-    crate::models::record_state(data, asset, AssetState::Ready, file, None);
+    crate::models::record_state(data, asset, crate::models::AssetState::Ready, file, None);
     Ok(loaded)
 }
 

@@ -84,10 +84,25 @@ fn moved(lines: Vec<TranscriptLine>, cuts: &[(f64, f64)]) -> Vec<TranscriptLine>
         .filter_map(|line| {
             let start = micros(after_cuts(seconds(line.start_us), cuts));
             let end = micros(after_cuts(seconds(line.end_us), cuts));
+            let text = line.text;
+            let words = line
+                .words
+                .into_iter()
+                .filter_map(|word| {
+                    let start_us = micros(after_cuts(seconds(word.start_us), cuts));
+                    let end_us = micros(after_cuts(seconds(word.end_us), cuts));
+                    (end_us > start_us).then_some(crate::speech::TranscriptWord {
+                        start_us,
+                        end_us,
+                        text: word.text,
+                    })
+                })
+                .collect();
             (end > start).then_some(TranscriptLine {
                 start_us: start,
                 end_us: end,
-                ..line
+                text,
+                words,
             })
         })
         .collect()
@@ -208,6 +223,7 @@ mod tests {
             start_us: micros(a),
             end_us: micros(b),
             text: String::new(),
+            words: Vec::new(),
         };
         // a pause from 1.5 to 2.5 s and one from 4 to 5 s
         let cuts = [(1.5, 2.5), (4.0, 5.0)];

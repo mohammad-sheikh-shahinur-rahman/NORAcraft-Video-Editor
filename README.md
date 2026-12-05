@@ -22,8 +22,13 @@
   - AI Selfie Segmentation & Portrait Background Removal.
   - Auto-captions and speech transcription.
   - Text-to-Speech (TTS) and voice effects.
+- **📥 Offline Model Storage:** Download on-device AI models from Settings, retain verified downloads for reuse, and remove downloaded models to free storage.
+- **📝 Captions:** Import/export SubRip (`.srt`) and WebVTT (`.vtt`), transcribe with on-device Whisper word timings, adjust word timing, and place word-synchronized captions.
 - **🎵 Audio Studio:** Multi-track audio mixing, pitch shift, volume envelope, noise reduction, and sound effect library.
 - **🗂️ Font Library:** Categorized font library (Bangla, Arabic, Clean, Signature, Bold, Display) with custom `.ttf`/`.otf` font import support.
+- **💾 Project Safety:** Configurable autosave, versioned recovery points, safe in-place restore, duplicate/trash/restore, and save-on-background.
+- **📱 Android Workflow:** Gallery import, system sharing, tablet/landscape layouts, generated media proxies for preview, social safe-area guides, and a persistent serial export queue with progress, cancel/retry, and storage/time estimates.
+- **🎵 Beat Sync & Templates:** Detect beats and apply main-track cuts with optional dissolves as one undoable edit; save and reuse project templates.
 
 ---
 
@@ -45,31 +50,42 @@ NORAcraft combines modern Android UI paradigms with a system-level Rust renderin
 ## 📦 Building & Development
 
 ### Prerequisites
-1. **Android Studio** (Ladybug / 2024.2+ recommended)
-2. **Android SDK** (API Level 29+ / Android 10+)
-3. **Rust Toolchain** (1.80+ with `aarch64-linux-android` target installed via `rustup target add aarch64-linux-android`)
-4. Connected Android device with USB debugging enabled.
+1. **Android Studio** (Ladybug / 2024.2+ recommended), JDK 17, Android SDK Platform 37 and Build-Tools 37.0.0.
+2. **Android NDK** 29.0.14206865 (the Linux NDK when building in WSL).
+3. **Rust** 1.93+ with the `aarch64-linux-android` target and `cargo-ndk` 4.1.2.
+4. Native build tools: Clang, libclang, CMake, Make, and pkg-config. The helper scripts build FFmpeg and fetch the matching sherpa-onnx runtime.
+5. A connected Android device with USB debugging enabled is only needed to install and try the APK.
 
 ### Build Steps
 
-1. **Clone the Repository:**
+1. **Clone the repository:**
    ```bash
    git clone https://github.com/mohammad-sheikh-shahinur-rahman/NORAcraft-Video-Editor.git
    cd NORAcraft-Video-Editor
    ```
 
-2. **Run Cargo Tests (Optional):**
+2. **Run the focused Rust tests (optional):**
    ```bash
    cargo test --manifest-path src/crates/concat-text/Cargo.toml
    cargo test --manifest-path src/crates/concat-project/Cargo.toml
    ```
 
-3. **Build & Install Android APK:**
-   Open the project in Android Studio or run via command line:
+3. **Build the Android APK on Linux or WSL:**
    ```bash
-   cd src/crates/capcraft-android/android
-   ./gradlew installDebug
+   cd src
+   rustup target add aarch64-linux-android
+   cargo install cargo-ndk --version 4.1.2 --locked
+   bash scripts/ffmpeg-mobile.sh aarch64-linux-android
+   bash scripts/sherpa-mobile.sh aarch64-linux-android
+   eval "$(scripts/mobile-env.sh aarch64-linux-android)"
+   cd crates/capcraft-android/android
+   ./gradlew assembleDebug
    ```
+   Set `ANDROID_HOME` and `ANDROID_NDK_HOME` before these commands. The helper scripts populate `vendor/` with the target libraries and configure `FFMPEG_DIR`, `SHERPA_ONNX_LIB_DIR`, and bindgen's Android sysroot.
+
+   On Windows, run `bash src/scripts/wsl-build.sh` from WSL2. Its defaults expect the checkout at `/mnt/j/NORAcraft` and the Windows SDK at `/mnt/e/Dev/Android/sdk`; set `NORACRAFT_REPO` and `ANDROID_SDK_SOURCE` to override those locations. The script builds in `~/nc-src` and copies the APK to `noracraft-debug.apk` in the checkout root.
+
+   The debug APK is written to `src/crates/capcraft-android/android/app/build/outputs/apk/debug/app-debug.apk`.
 
 ---
 

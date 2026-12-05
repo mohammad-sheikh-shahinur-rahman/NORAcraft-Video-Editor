@@ -61,6 +61,16 @@ class ExportService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(opening(context))
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Cancel",
+                PendingIntent.getBroadcast(
+                    context,
+                    43,
+                    Intent(context, CancelExportReceiver::class.java).setAction(CancelExportReceiver.ACTION),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                ),
+            )
             .build()
 
         /** Starts keeping the app alive for an export. */

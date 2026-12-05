@@ -118,7 +118,7 @@ impl Enhancers {
         // Fetched first when nothing is on disk; a file that is there but
         // will not load is checked against its digest and fetched again
         // whole when it is not what its table says.
-        let enhancer = Arc::new(crate::models::load_or_repair(
+        let enhancer = Arc::new(crate::cutout::load_or_repair(
             &self.data,
             spec.file,
             &file,

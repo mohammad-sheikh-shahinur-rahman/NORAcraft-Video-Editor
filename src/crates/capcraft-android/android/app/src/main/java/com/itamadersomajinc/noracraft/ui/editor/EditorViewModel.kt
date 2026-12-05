@@ -32,6 +32,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -99,9 +100,19 @@ sealed interface Panel {
     data object BatchEdit : Panel
     data object Beats : Panel
     data object Stabilize : Panel
+    data object OfflineModels : Panel
 
     /** What a package picker applies to. */
     enum class Target { Clip, Layer }
+}
+
+private fun srtTime(timeUs: Long): String {
+    val millis = timeUs.coerceAtLeast(0L) / 1_000L
+    val hours = millis / 3_600_000L
+    val minutes = millis / 60_000L % 60
+    val seconds = millis / 1_000L % 60
+    val fraction = millis % 1_000L
+    return String.format(Locale.ROOT, "%02d:%02d:%02d,%03d", hours, minutes, seconds, fraction)
 }
 
 /** Where the timeline keeps beat marks, by media id. */
@@ -148,6 +159,26 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
         runCatching { com.itamadersomajinc.noracraft.core.setLinkage(on) }
         message = if (on) "Elements follow the main track" else "Elements stay where they are"
     }
+
+    fun toggleProxyPreview() {
+        proxyPreview = !proxyPreview
+        getApplication<Application>()
+            .getSharedPreferences("noracraft_settings", android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("proxy_preview", proxyPreview)
+            .apply()
+        message = if (proxyPreview) "Low-resolution preview on" else "Full-resolution preview on"
+    }
+
+    fun toggleSafeAreaGuides() {
+        safeAreaGuides = !safeAreaGuides
+        getApplication<Application>()
+            .getSharedPreferences("noracraft_settings", android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("safe_area_guides", safeAreaGuides)
+            .apply()
+    }
+
     var panel: Panel? by mutableStateOf(null)
     var message: String? by mutableStateOf(null)
     /** A long operation in progress, shown over the editor ("Importing"). */
@@ -163,12 +194,21 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
     var timelineHeight by mutableStateOf(EditorMetrics.TimelineHeight)
     /** The height the preview, the play bar and the timeline share, under the top bar. */
     var areaHeight by mutableStateOf(androidx.compose.ui.unit.Dp(0f))
+    var proxyPreview by mutableStateOf(
+        app.getSharedPreferences("noracraft_settings", android.content.Context.MODE_PRIVATE)
+            .getBoolean("proxy_preview", false),
+    )
+    var safeAreaGuides by mutableStateOf(
+        app.getSharedPreferences("noracraft_settings", android.content.Context.MODE_PRIVATE)
+            .getBoolean("safe_area_guides", false),
+    )
     /** While set, a tap on the preview picks a colour (RGB) for it instead of selecting. */
     var pickColor: ((Int) -> Unit)? by mutableStateOf(null)
     /** The last frame the preview showed, for picking colours from. */
     @Volatile var lastFrame: android.graphics.Bitmap? = null
 
     private var saveJob: Job? = null
+    private var savedRevision: ULong? = null
 
     fun open(incoming: List<Uri>, then: String? = null) {
         if (session != null) return
@@ -178,6 +218,7 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
             val s = opened.getOrThrow()
             session = s
             timeline = withContext(Threads.commands) { s.view() }
+            savedRevision = timeline?.revision
             // a photo project opened again exports a picture, as it did when it was made
             if (java.io.File(path, PHOTO_MARK).exists()) {
                 photoTab = true
@@ -629,6 +670,17 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
     /** Every beat on the timeline, for edges to snap to. */
     fun allBeatTimes(): List<Long> = timeline?.rows.orEmpty().flatMap { r -> r.clips.flatMap { beatTimes(it) } }
 
+    /** Cuts the main visual track on the timeline's existing beat marks in one undoable edit. */
+    fun syncBeats(transitionId: String) {
+        if (session == null) return
+        val times = allBeatTimes().distinct().sorted()
+        if (times.isEmpty()) {
+            message = "Add or detect beat marks first"
+            return
+        }
+        edit { syncMainToBeats(times, transitionId) }
+    }
+
     /** Sets the beats of the file behind a clip (null or empty takes them off), as one undo step. */
     fun setBeats(mediaId: String, marks: List<Double>?) {
         val all = JSONObject()
@@ -832,6 +884,12 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
     /** The transcript heard for this project, kept while it is open; null until one is made. */
     var transcript: List<com.itamadersomajinc.noracraft.core.TranscriptLine>? by mutableStateOf(null)
 
+    /** Places the transcript's measured word timings as individual, synchronized captions. */
+    fun placeTimedCaptions() {
+        val lines = transcript ?: return
+        edit { placeWordCaptions(lines, true) }
+    }
+
     /** Silences the timeline's sound (while recording a voice-over). */
     fun setMuted(muted: Boolean) {
         viewModelScope.launch(Threads.commands) { runCatching { com.itamadersomajinc.noracraft.core.setMuted(muted) } }
@@ -877,6 +935,31 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
         }
     }
 
+    /** Writes the timeline's caption clips as a UTF-8 SubRip file. */
+    fun exportCaptions(uri: Uri) {
+        val captionIds = captions
+        val clips = timeline?.rows.orEmpty().flatMap { it.clips }
+            .filter { it.id in captionIds }
+            .sortedBy { it.startUs }
+        if (clips.isEmpty()) {
+            message = "There are no captions to export"
+            return
+        }
+        val srt = clips.mapIndexed { index, clip ->
+            "${index + 1}\n${srtTime(clip.startUs)} --> ${srtTime(clip.startUs + clip.durationUs)}\n${clip.text.trim()}"
+        }.joinToString("\n\n", postfix = "\n")
+        viewModelScope.launch {
+            val result = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    val output = getApplication<Application>().contentResolver.openOutputStream(uri, "wt")
+                        ?: error("Could not open the selected file.")
+                    output.bufferedWriter(Charsets.UTF_8).use { it.write(srt) }
+                }
+            }
+            result.onSuccess { message = "Captions saved" }.onFailure(::fail)
+        }
+    }
+
     /** Takes a view an engine job (captions, a reading) finished with. */
     fun applyView(view: TimelineView, select: String? = null) {
         timeline = view
@@ -891,37 +974,59 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
     }
 
     private fun scheduleSave() {
-        saveJob?.cancel()
+        if (saveJob?.isActive == true) return
         saveJob = viewModelScope.launch {
-            delay(800)
-            withContext(Threads.commands) { runCatching { session?.save() } }
+            while (true) {
+                val prefs = getApplication<Application>()
+                    .getSharedPreferences("noracraft_settings", android.content.Context.MODE_PRIVATE)
+                val interval = when (prefs.getString("auto_save", "Every 1 min")) {
+                    "Every 30 sec" -> 30_000L
+                    "Every 5 min" -> 300_000L
+                    else -> 60_000L
+                }
+                delay(interval)
+                val revision = timeline?.revision ?: continue
+                if (revision == savedRevision) continue
+                val result = withContext(Threads.commands) {
+                    runCatching { session?.save() ?: error("The project is no longer open.") }
+                }
+                result.onSuccess { savedRevision = timeline?.revision }.onFailure(::fail)
+            }
         }
     }
 
     /** Writes the project now. */
     suspend fun saveNow() {
         saveJob?.cancel()
-        withContext(Threads.commands) { runCatching { session?.save() } }
+        saveJob = null
+        val result = withContext(Threads.commands) {
+            runCatching { session?.save() ?: error("The project is no longer open.") }
+        }
+        result.onSuccess { savedRevision = timeline?.revision }.onFailure(::fail)
     }
 
     /** Saves now and lets the player go; a project left with nothing on it is deleted. */
-    suspend fun close() {
+    suspend fun close(): Boolean {
         saveJob?.cancel()
+        saveJob = null
         val empty = timeline?.rows?.all { it.clips.isEmpty() } ?: false
-        withContext(Threads.commands) {
-            runCatching { pause() }
-            runCatching { clearPlayback() }
-            if (empty) {
-                runCatching { com.itamadersomajinc.noracraft.core.deleteProject(path) }
-            } else {
-                runCatching { session?.save() }
+        val result = withContext(Threads.commands) {
+            runCatching {
+                pause()
+                clearPlayback()
+                if (empty) com.itamadersomajinc.noracraft.core.deleteProject(path)
+                else session?.save() ?: error("The project is no longer open.")
             }
         }
+        result.onFailure(::fail)
+        if (result.isSuccess) savedRevision = timeline?.revision
+        return result.isSuccess
     }
 
     override fun onCleared() {
         super.onCleared()
-        runCatching { session?.save() }
+        saveJob?.cancel()
+        runCatching { session?.save() }.onFailure { android.util.Log.e("NORAcraft", "final project save failed", it) }
         runCatching { clearPlayback() }
         session?.destroy()
     }

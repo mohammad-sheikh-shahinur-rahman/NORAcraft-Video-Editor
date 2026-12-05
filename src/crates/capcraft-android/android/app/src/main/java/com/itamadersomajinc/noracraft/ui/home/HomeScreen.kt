@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -79,15 +80,26 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.itamadersomajinc.noracraft.core.ProjectSummary
+import com.itamadersomajinc.noracraft.core.ProjectBackup
+import com.itamadersomajinc.noracraft.core.ProjectTemplate
+import com.itamadersomajinc.noracraft.core.ExportSettings
 import com.itamadersomajinc.noracraft.core.createProject
+import com.itamadersomajinc.noracraft.core.createProjectBackup
+import com.itamadersomajinc.noracraft.core.exportPath
+import com.itamadersomajinc.noracraft.core.instantiateProjectTemplate
 import com.itamadersomajinc.noracraft.core.deleteProject
 import com.itamadersomajinc.noracraft.core.listTrash
 import com.itamadersomajinc.noracraft.core.restoreProject
 import com.itamadersomajinc.noracraft.core.trashProject
 import com.itamadersomajinc.noracraft.core.duplicateProject
+import com.itamadersomajinc.noracraft.core.listProjectBackups
+import com.itamadersomajinc.noracraft.core.listProjectTemplates
 import com.itamadersomajinc.noracraft.core.listProjects
 import com.itamadersomajinc.noracraft.core.renameProject
+import com.itamadersomajinc.noracraft.core.restoreProjectBackup
+import com.itamadersomajinc.noracraft.core.saveProjectTemplate
 import com.itamadersomajinc.noracraft.engine.Threads
+import com.itamadersomajinc.noracraft.engine.ExportQueue
 import com.itamadersomajinc.noracraft.engine.clock
 import com.itamadersomajinc.noracraft.engine.userMessage
 import com.itamadersomajinc.noracraft.ui.Glyph
@@ -226,6 +238,7 @@ fun HomeScreen(
     open: (path: String, incoming: List<Uri>, then: String?) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val appContext = LocalContext.current.applicationContext
     var projects by remember { mutableStateOf<List<ProjectSummary>?>(null) }
     var refresh by remember { mutableStateOf(0) }
     var menuFor by remember { mutableStateOf<ProjectSummary?>(null) }
@@ -246,6 +259,15 @@ fun HomeScreen(
     var showingTrash by remember { mutableStateOf(false) }
     var trashMenu by remember { mutableStateOf<ProjectSummary?>(null) }
     var purging by remember { mutableStateOf<ProjectSummary?>(null) }
+    var backupsFor by remember { mutableStateOf<ProjectSummary?>(null) }
+    var backups by remember { mutableStateOf<List<ProjectBackup>>(emptyList()) }
+    var restoringBackup by remember { mutableStateOf<Pair<ProjectSummary, ProjectBackup>?>(null) }
+    var makingBackup by remember { mutableStateOf(false) }
+    var templatesFor by remember { mutableStateOf<ProjectSummary?>(null) }
+    var templates by remember { mutableStateOf<List<ProjectTemplate>>(emptyList()) }
+    var queueFor by remember { mutableStateOf<ProjectSummary?>(null) }
+    var showExportQueue by remember { mutableStateOf(false) }
+    var offlineModels by remember { mutableStateOf(false) }
 
     // the Projects tab, however it is reached, takes the mark of the project just edited off
     LaunchedEffect(tab) { if (tab == 1) JustEdited.path = null }
@@ -259,6 +281,25 @@ fun HomeScreen(
     LaunchedEffect(refresh) {
         projects = withContext(Threads.commands) { runCatching { listProjects() }.getOrDefault(emptyList()) }
         trash = withContext(Threads.commands) { runCatching { listTrash() }.getOrDefault(emptyList()) }
+    }
+    LaunchedEffect(backupsFor?.path, refresh) {
+        val project = backupsFor ?: return@LaunchedEffect
+        backups = withContext(Threads.commands) {
+            runCatching { listProjectBackups(project.path) }.getOrElse {
+                message = it.userMessage
+                emptyList()
+            }
+        }
+    }
+    LaunchedEffect(templatesFor?.path, refresh) {
+        if (templatesFor != null) {
+            templates = withContext(Threads.commands) {
+                runCatching { listProjectTemplates() }.getOrElse {
+                    message = it.userMessage
+                    emptyList()
+                }
+            }
+        }
     }
 
     // Light bars over the light pages, light icons over the picture at the top of Edit and over the
@@ -406,6 +447,7 @@ fun HomeScreen(
                         onTrashMenu = { trashMenu = it },
                     )
                     else -> MeTab(
+                        onOfflineModels = { offlineModels = true },
                         onLicences = { licences = true },
                         onAbout = { about = true },
                         onPrivacy = { privacyPolicy = true },
@@ -478,8 +520,141 @@ fun HomeScreen(
                         refresh++
                     }
                 },
+                onBackups = {
+                    backups = emptyList()
+                    backupsFor = p
+                    menuFor = null
+                },
+                onSaveTemplate = {
+                    menuFor = null
+                    scope.launch {
+                        runCatching {
+                            withContext(Threads.commands) {
+                                saveProjectTemplate(p.path, p.name.ifBlank { "Template" })
+                            }
+                        }.onSuccess { message = "Template saved: ${it.name}" }
+                            .onFailure { message = it.userMessage }
+                    }
+                },
+                onTemplates = {
+                    templatesFor = p
+                    menuFor = null
+                },
+                onQueueExport = {
+                    queueFor = p
+                    menuFor = null
+                },
+                onShowQueue = {
+                    showExportQueue = true
+                    menuFor = null
+                },
                 onDelete = { menuFor = null; deleting = p },
             )
+        }
+        queueFor?.let { project ->
+            QueueExportSheet(
+                project = project,
+                onDismiss = { queueFor = null },
+                onQueue = { resolution ->
+                    queueFor = null
+                    scope.launch {
+                        runCatching {
+                            withContext(Threads.commands) {
+                                val fileName = "NORAcraft_${System.currentTimeMillis()}.mp4"
+                                val settings = ExportSettings(
+                                    resolution.toUInt(),
+                                    30u,
+                                    0u,
+                                    false,
+                                    exportPath(fileName),
+                                )
+                                ExportQueue.enqueue(appContext, project.path, settings)
+                            }
+                        }.onSuccess { message = "Added to export queue" }
+                            .onFailure { message = it.userMessage }
+                    }
+                },
+            )
+        }
+        if (showExportQueue) {
+            ExportQueueSheet(
+                onDismiss = { showExportQueue = false },
+                onCancel = { work -> ExportQueue.cancel(appContext, work.id) },
+                onRetry = { work ->
+                    runCatching { ExportQueue.retry(appContext, work.outputData) }
+                        .onFailure { message = it.userMessage }
+                },
+            )
+        }
+        if (offlineModels) {
+            OfflineModelsSheet(
+                context = appContext,
+                onDismiss = { offlineModels = false },
+                onMessage = { message = it },
+            )
+        }
+        templatesFor?.let { source ->
+            TemplateSheet(
+                source = source,
+                templates = templates,
+                onDismiss = { templatesFor = null },
+                onUse = { template ->
+                    val name = newProjectName(projects.orEmpty())
+                    scope.launch {
+                        runCatching {
+                            withContext(Threads.commands) {
+                                instantiateProjectTemplate(template.path, name, emptyMap())
+                            }
+                        }.onSuccess { project ->
+                            templatesFor = null
+                            edit(project.path, emptyList(), null)
+                        }.onFailure { message = it.userMessage }
+                    }
+                },
+            )
+        }
+        backupsFor?.let { p ->
+            BackupsSheet(
+                project = p,
+                backups = backups,
+                busy = makingBackup,
+                onDismiss = { backupsFor = null },
+                onCreate = {
+                    if (!makingBackup) {
+                        makingBackup = true
+                        scope.launch {
+                            runCatching { withContext(Threads.commands) { createProjectBackup(p.path) } }
+                                .onSuccess { backup ->
+                                    backups = listOf(backup) + backups
+                                    message = "Recovery point saved (${size(backup.sizeBytes)})"
+                                }
+                                .onFailure { message = it.userMessage }
+                            makingBackup = false
+                        }
+                    }
+                },
+                onRestore = { backup -> restoringBackup = p to backup },
+            )
+        }
+        restoringBackup?.let { (p, backup) ->
+            HomeConfirm(
+                text = "Restore the version from ${ago(backup.createdMs)}? The current project will first be saved as a recovery point.",
+                confirm = "Restore",
+                onDismiss = { restoringBackup = null },
+            ) {
+                restoringBackup = null
+                scope.launch {
+                    runCatching {
+                        withContext(Threads.commands) {
+                            restoreProjectBackup(p.path, backup.path)
+                        }
+                    }.onSuccess {
+                        backupsFor = null
+                        message = "Project restored"
+                    }.onFailure { message = it.userMessage }
+                    refresh++
+                }
+            }
         }
         renaming?.let { p ->
             RenameSheet(p.name, onDismiss = { renaming = null }) { name ->
@@ -1329,6 +1504,7 @@ private fun BottomBar(tab: Int, latest: ProjectSummary?, onTab: (Int) -> Unit) {
 /** The app's studio settings: rich configuration for export, timeline, storage, AI, and about. */
 @Composable
 private fun MeTab(
+    onOfflineModels: () -> Unit,
     onLicences: () -> Unit,
     onAbout: () -> Unit,
     onPrivacy: () -> Unit,
@@ -1446,6 +1622,7 @@ private fun MeTab(
 
             // Category: AI & Audio Engine
             SettingSectionHeader("Audio & Smart AI")
+            SettingRow("Offline model storage", "Download or remove on-device models", onOfflineModels)
             SettingSwitchRow(
                 label = "On-Device Speech AI",
                 description = "Sherpa-ONNX offline voice-to-text & transcription",
@@ -2127,7 +2304,7 @@ private fun clearCaches(context: android.content.Context): Long {
 
 /** A dimmed backdrop that closes what sits on it when tapped. */
 @Composable
-private fun Scrim(onDismiss: () -> Unit, alignment: Alignment, content: @Composable () -> Unit) {
+internal fun Scrim(onDismiss: () -> Unit, alignment: Alignment, content: @Composable () -> Unit) {
     androidx.activity.compose.BackHandler(onBack = onDismiss)
     Box(
         Modifier.fillMaxSize().background(Color(0x66000000)).clickable(
@@ -2183,9 +2360,122 @@ private fun TrashSheet(p: ProjectSummary, onDismiss: () -> Unit, onRestore: () -
     }
 }
 
+@Composable
+private fun BackupsSheet(
+    project: ProjectSummary,
+    backups: List<ProjectBackup>,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onCreate: () -> Unit,
+    onRestore: (ProjectBackup) -> Unit,
+) {
+    Scrim(onDismiss, Alignment.BottomCenter) {
+        Column(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
+                .background(Home.Sheet).navigationBarsPadding().padding(bottom = 12.dp),
+        ) {
+            Box(Modifier.align(Alignment.CenterHorizontally).padding(vertical = 8.dp).size(36.dp, 4.dp).clip(RoundedCornerShape(2.dp)).background(Home.Grabber))
+            Text("Recovery points", style = ink(18f, FontWeight.Bold), modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+            Text(
+                project.name.ifBlank { "Untitled project" },
+                style = ink(13f, color = Home.Muted),
+                modifier = Modifier.padding(horizontal = 16.dp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            SheetRow(LucideIcons.Copy, if (busy) "Saving recovery point…" else "Create recovery point", onCreate)
+            if (backups.isEmpty()) {
+                Text(
+                    "No recovery points yet",
+                    style = ink(14f, color = Home.Muted),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                )
+            } else {
+                LazyColumn(Modifier.heightIn(max = 300.dp)) {
+                    items(backups, key = { it.path }) { backup ->
+                        Row(
+                            Modifier.fillMaxWidth().height(54.dp).clickable { onRestore(backup) }.padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Glyph(LucideIcons.RotateCcw, Home.Ink, size = 20.dp)
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(ago(backup.createdMs), style = ink(14f, FontWeight.Medium))
+                                Text(size(backup.sizeBytes), style = ink(12f, color = Home.Muted))
+                            }
+                            Text("Restore", style = ink(13f, color = Palette.Accent))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TemplateSheet(
+    source: ProjectSummary,
+    templates: List<ProjectTemplate>,
+    onDismiss: () -> Unit,
+    onUse: (ProjectTemplate) -> Unit,
+) {
+    Scrim(onDismiss, Alignment.BottomCenter) {
+        Column(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
+                .background(Home.Sheet).navigationBarsPadding().padding(bottom = 12.dp),
+        ) {
+            Box(Modifier.align(Alignment.CenterHorizontally).padding(vertical = 8.dp).size(36.dp, 4.dp).clip(RoundedCornerShape(2.dp)).background(Home.Grabber))
+            Text("Project templates", style = ink(18f, FontWeight.Bold), modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+            Text(
+                "Reusable layouts saved from ${source.name.ifBlank { "your projects" }}",
+                style = ink(13f, color = Home.Muted),
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+            if (templates.isEmpty()) {
+                Text(
+                    "No templates saved yet. Use “Save as template” from a project menu.",
+                    style = ink(14f, color = Home.Muted),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 18.dp),
+                )
+            } else {
+                LazyColumn(Modifier.heightIn(max = 340.dp)) {
+                    items(templates, key = { it.path }) { template ->
+                        Row(
+                            Modifier.fillMaxWidth().height(64.dp).clickable { onUse(template) }.padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Glyph(LucideIcons.Copy, Home.Ink, size = 20.dp)
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(template.name, style = ink(14f, FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    "${template.width} × ${template.height} · ${template.slots.size} media slots",
+                                    style = ink(12f, color = Home.Muted),
+                                )
+                            }
+                            Text("Use", style = ink(13f, color = Palette.Accent))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /** A project's menu: its cover and name at the top, then one row an action. */
 @Composable
-private fun ProjectSheet(p: ProjectSummary, onDismiss: () -> Unit, onRename: () -> Unit, onDuplicate: () -> Unit, onDelete: () -> Unit) {
+private fun ProjectSheet(
+    p: ProjectSummary,
+    onDismiss: () -> Unit,
+    onRename: () -> Unit,
+    onDuplicate: () -> Unit,
+    onBackups: () -> Unit,
+    onSaveTemplate: () -> Unit,
+    onTemplates: () -> Unit,
+    onQueueExport: () -> Unit,
+    onShowQueue: () -> Unit,
+    onDelete: () -> Unit,
+) {
     val cover = rememberCover(p)
     Scrim(onDismiss, Alignment.BottomCenter) {
         Column(
@@ -2207,6 +2497,11 @@ private fun ProjectSheet(p: ProjectSummary, onDismiss: () -> Unit, onRename: () 
             Box(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp).height(1.dp).background(Home.Hairline))
             SheetRow(LucideIcons.Pencil, "Rename", onRename)
             SheetRow(LucideIcons.Copy, "Duplicate", onDuplicate)
+            SheetRow(LucideIcons.RotateCcw, "Recovery points", onBackups)
+            SheetRow(LucideIcons.Copy, "Save as template", onSaveTemplate)
+            SheetRow(LucideIcons.Copy, "Use a template", onTemplates)
+            SheetRow(LucideIcons.Play, "Queue export", onQueueExport)
+            SheetRow(LucideIcons.Copy, "Export queue", onShowQueue)
             SheetRow(LucideIcons.Trash2, "Delete", onDelete)
         }
     }

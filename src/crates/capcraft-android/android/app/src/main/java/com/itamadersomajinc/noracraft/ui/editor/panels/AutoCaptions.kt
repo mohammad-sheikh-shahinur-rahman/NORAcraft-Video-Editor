@@ -52,6 +52,7 @@ import com.itamadersomajinc.noracraft.ui.LucideIcons
 import com.itamadersomajinc.noracraft.ui.Palette
 import com.itamadersomajinc.noracraft.ui.Type
 import com.itamadersomajinc.noracraft.ui.editor.EditorViewModel
+import com.itamadersomajinc.noracraft.ui.editor.Panel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -336,6 +337,12 @@ fun AutoCaptionsSheet(vm: EditorViewModel, lyrics: Boolean = false) {
                                 style = Type.Small.copy(color = Palette.TextSecondary),
                             )
                         }
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().height(44.dp).clickable { vm.panel = Panel.OfflineModels }.padding(start = 48.dp, end = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Manage offline models…", style = Type.Body.copy(color = Palette.Accent))
                     }
                 }
             }

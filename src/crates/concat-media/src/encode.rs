@@ -619,7 +619,7 @@ fn open_video(
                         pix_fmt: Pixel,
                         apply_color: bool,
                         bitrate: Option<u32>|
-     -> Result<ffmpeg::codec::context::Context> {
+     -> Result<encoder::video::Video> {
         let w = if family == Family::MediaCodec || cfg!(target_os = "android") {
             ((w / 16) * 16).max(16)
         } else {
@@ -763,17 +763,6 @@ fn open_video(
             },
             "allow_sw" => "1",
         },
-        _ if family == Family::MediaCodec => ffmpeg::dict! {
-            "bitrate_mode" => "vbr",
-        },
-        _ if family == Family::MediaFoundation => ffmpeg::dict! {
-            "rate_control" => if cbr { "cbr" } else { "u_vbr" },
-        },
-        _ if family == Family::Nvenc && cbr => ffmpeg::dict! {
-            "preset" => "p5",
-            "rc" => "cbr",
-            "b" => bitrate.as_str(),
-            "maxrate" => bitrate.as_str(),
         _ if family == Family::MediaCodec => ffmpeg::dict! {},
         _ if family == Family::MediaFoundation => ffmpeg::dict! {
             "rate_control" => if cbr { "cbr" } else { "u_vbr" },
